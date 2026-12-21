@@ -159,7 +159,8 @@ strong{font-size:15px}h1{font-size:23px;margin:0}p{color:#56676e;margin:6px 0;ov
 button,select{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0 12px;height:34px;border-radius:4px}
 button:hover,select:hover{background:#dfeee9}button[aria-pressed=true],#play{background:var(--accent);color:white}
 button:disabled{color:#aab5b5;cursor:default}main{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-figure{margin:0;min-width:0}figcaption{font-size:15px;font-weight:600;border-top:3px solid #76868d;padding:5px 0;gap:2px}
+figure{margin:0;min-width:0;position:relative}figcaption{font-size:15px;font-weight:600;border-top:3px solid #76868d;padding:5px 0;gap:2px}
+figure[aria-busy=true]::after{content:'加载中';position:absolute;inset:41px 0 0;display:grid;place-items:center;color:white;background:#101616;border-radius:4px;pointer-events:none}
 figcaption a,.zoom{color:#53666c;padding:0;width:28px;height:28px;justify-content:center}
 figcaption a:hover{color:var(--accent)}.zoom{display:grid;place-items:center}
 figcaption span:last-child{gap:0}figcaption svg{width:16px;height:16px}
@@ -269,7 +270,7 @@ const videos=names.map(name=>{
     $('main').classList.toggle('focus',expanded);
     icon(zoom,expanded?'shrink':'expand',expanded?'返回对照':'放大 '+title.textContent);
   };
-  v.style.aspectRatio=c.size.join(' / ');v.onerror=()=>{$('#error').textContent='无法加载视频，请检查文件夹中的 MP4 文件。';stop()};
+  v.style.aspectRatio=c.size.join(' / ');
   return v;
 });
 document.addEventListener('keydown',e=>{
@@ -318,22 +319,57 @@ seek.oninput=()=>{stop();jump(+seek.value)};
 $('#prev').onclick=()=>{stop();jump(+seek.value-1)};
 $('#next').onclick=()=>{stop();jump(+seek.value+1)};
 rate.onchange=()=>videos.forEach(v=>v.playbackRate=+rate.value);
+// Some static hosts serve MP4 without byte ranges. Cache short clips as seekable
+// blobs for this page's lifetime, and keep direct file URLs for offline reports.
+const sources=new Map();
+function source(path) {
+  if(location.protocol==='file:')return path;
+  if(!sources.has(path))sources.set(path,fetch(path).then(response=>{
+    if(!response.ok)throw Error(response.status);
+    return response.blob();
+  }).then(blob=>URL.createObjectURL(blob)).catch(error=>{
+    sources.delete(path);throw error;
+  }));
+  return sources.get(path);
+}
+let loadId=0;
 function switchLane(next) {
   stop();lane=next;lastChunk=-1;
   document.querySelectorAll('[data-lane]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.lane===lane));
   $('#error').textContent='';
   $('figcaption span').textContent=lane==='rgb'?'参考视频':'G · 可见身份真值';
   const files=[lane==='rgb'?'reference':'gt',...entries.map(([key])=>key+'/'+lane)];
+  const id=++loadId;
+  let pending=videos.length;
   play.disabled=true;
-  videos.forEach((v,i)=>{
-    const link=v.parentElement.querySelector('a');
-    link.href=files[i]+'.mp4';link.download=files[i].replace('/','-')+'.mp4';
-    v.setAttribute('aria-label',v.parentElement.querySelector('span').textContent);
+  videos.forEach(async(v,i)=>{
+    const tile=v.parentElement, link=tile.querySelector('a'), path=files[i]+'.mp4';
+    link.href=path;link.download=files[i].replace('/','-')+'.mp4';
+    v.setAttribute('aria-label',tile.querySelector('span').textContent);
+    tile.setAttribute('aria-busy','true');
+    v.removeAttribute('src');v.load();
+    v.onerror=()=>{
+      if(id!==loadId)return;
+      if(v.src.startsWith('blob:'))URL.revokeObjectURL(v.src);
+      sources.delete(path);
+      tile.removeAttribute('aria-busy');
+      play.disabled=true;stop();
+      $('#error').textContent=`无法加载 ${path}，请重新选择视频轨道。`;
+    };
     v.onloadedmetadata=()=>{
       v.currentTime=(+seek.value+.25)/c.fps;v.playbackRate=+rate.value;
-      play.disabled=videos.some(other=>!other.readyState);
     };
-    v.src=files[i]+'.mp4';v.load();
+    v.onloadeddata=()=>{
+      tile.removeAttribute('aria-busy');
+      pending--;
+      play.disabled=pending>0;
+    };
+    try {
+      const url=await source(path);
+      if(id===loadId)v.src=url;
+    } catch {
+      if(id===loadId)v.onerror();
+    }
   });
   document.querySelectorAll('label i').forEach(t=>t.remove());
   for(const [start] of chunks[lane].slice(1))make('i',$('label')).style.left=100*start/n+'%';

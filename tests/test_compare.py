@@ -48,7 +48,7 @@ class CompareTest(unittest.TestCase):
         self.assertNotIn("x_miou", html)
         self.assertNotIn("both_correct", html)
         self.assertNotIn(str(self.out.parent), html)
-        self.assertNotIn("fetch(", html)
+        self.assertIn('href="metrics.csv"', html)
         self.assertEqual(len(list(self.out.rglob("*.mp4"))), 11)
         for key in MODELS:
             path = self.out / key

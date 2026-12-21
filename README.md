@@ -82,7 +82,13 @@ ubb compare "$out/robot-h3" "$out/robot-eden" "$out/robot-mundo" --dest "$out/ro
 
 ### 更新网站
 
-在已登录目标 Cloudflare 账户的环境中，用 Wrangler 将 `compare` 的产出单独上传到现有 Pages 项目。GitHub 只同步代码。发布前检查样本、提示词和模型输出是否适合公开展示。
+网页按所选轨道缓存短视频，支持在不提供字节范围请求的静态站点上逐帧定位。按 [工具说明](tools/README.md) 安装 Playwright 后，可先用以下命令检查本地文件和模拟的 HTTP 整文件响应。测试不会上传文件。
+
+```bash
+node tools/check-comparison.mjs "$out/robot-compare"
+```
+
+检查样本、提示词和模型输出适合公开展示后，在已登录目标 Cloudflare 账户的环境中，用 Wrangler 将 `compare` 的产出单独上传到现有 Pages 项目。GitHub 只同步代码。
 
 ```bash
 wrangler pages deploy "$out/robot-compare" --project-name understand-before-bench --branch main
@@ -155,7 +161,7 @@ understand-before-bench/
     metrics.py, audit.py    评测和请求校验
     report.py, compare.py   单次运行报告和三模型同步对比
   docs/                     两个独立推理环境与复现命令
-  tools/                    程序场景标注
+  tools/                    程序场景标注和播放器检查
   scripts/                  H3 单卡服务
   examples/                 动态指令
   tests/                    离线测试
