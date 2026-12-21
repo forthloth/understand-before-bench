@@ -49,6 +49,8 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(summary["metrics"]["ab_miou"]["mean"], 1.0)
             self.assertEqual(summary["metrics"]["rgb_fps"]["n"], 2)
             self.assertFalse((run / "untagged/123/x.mp4").exists())
+            self.assertFalse((run / "tagged/123/x.mp4").exists())
+            self.assertNotIn("RGB 跟踪", (run / "index.html").read_text())
             self.assertEqual(len(read_video(run / "tagged/123/seg_b.mp4")), 6)
             self.assertIn("tagged/123", (run / "index.html").read_text())
             subprocess.run(cmd + ["score", str(run)], check=True, capture_output=True)

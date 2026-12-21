@@ -26,7 +26,7 @@ def report(folder):
         writer.writerows(rows)
     summary = {}
     for key in ("rgb_fps", "age_p95_ms", "motion_mae", "static_miou", "seg_a_miou", "seg_b_miou",
-                "ab_miou", "x_miou", "both_correct", "both_wrong"):
+                "ab_miou", "seg_a_boundary_f", "seg_b_boundary_f"):
         values = [row[key] for row in rows if row.get(key) is not None]
         if values:
             summary[key] = {"mean": mean(values), "n": len(values)}
@@ -59,7 +59,7 @@ output{font-variant-numeric:tabular-nums;min-width:96px}main.short{grid-template
 <nav><button id="play">播放</button><input type="range" min="0" value="0" step="1" aria-label="帧"><output></output></nav>
 <dl></dl>
 <p>身份 mIoU 排除首帧。分割 B 沿用交换后的首帧配色，计分时按固定映射还原。
-X 从首帧真值出发，仅用生成的 RGB 做光流跟踪。结果用于诊断，仍需人工核验。</p>
+身份分数衡量模型生成的分割，RGB 画面需独立核验。</p>
 <p>延迟按 24 fps 输入、各块串行生成模拟。整段输入和分块输入的结果分别解读。</p>
 <script>
 const rows=$ROWS;
@@ -86,7 +86,7 @@ seek.oninput=()=>{pause();jump(+seek.value)};
 sample.onchange=()=>{
   pause(); const r=rows[sample.value];grid.replaceChildren();videos=[];
   const items=[['reference','参考视频'],['rgb','生成 RGB']];
-  if(r.x_miou!=null)items.push(['gt','G · 可见身份真值'],['x','X · RGB 跟踪']);
+  if(r.id_names)items.push(['gt','G · 可见身份真值']);
   if(r.seg_a_miou!=null)items.push(['seg_a','S · 配色 A']);
   if(r.seg_b_miou!=null)items.push(['seg_b','S · 配色 B']);
   grid.classList.toggle('short',items.length<=4);
@@ -100,8 +100,8 @@ sample.onchange=()=>{
   el('#info').textContent=`${r.model} · ${r.protocol} · ${r.chunk_count} 块 · 每块至多 ${r.chunk} 帧 · 历史 ${r.history} 帧`;
   el('#details').href=r.path+'/scores.json';el('#trace').href=r.path+'/rgb.json';
   const metrics={rgb_fps:'RGB 帧/秒',ttff_s:'首帧就绪 / 秒',age_p95_ms:'帧龄 P95 / 毫秒',motion_mae:'运动 MAE',
-    static_miou:'静态 mIoU',seg_a_miou:'A mIoU',seg_b_miou:'B mIoU',ab_miou:'A/B 一致性',x_miou:'X mIoU',
-    seg_a_boundary_f:'A 边界 F',both_correct:'双方正确',seg_only:'仅 A 正确',x_only:'仅 X 正确',both_wrong:'双方错误'};
+    static_miou:'静态 mIoU',seg_a_miou:'A mIoU',seg_b_miou:'B mIoU',ab_miou:'A/B 一致性',
+    seg_a_boundary_f:'A 边界 F',seg_b_boundary_f:'B 边界 F',seg_a_cross_chunk:'A 跨块命中',seg_b_cross_chunk:'B 跨块命中'};
   el('dl').replaceChildren();
   for(const [key,label] of Object.entries(metrics))if(r[key]!=null){
     const box=document.createElement('div');box.innerHTML=`<dt>${label}</dt><dd>${Number(r[key]).toFixed(3)}</dd>`;el('dl').append(box)

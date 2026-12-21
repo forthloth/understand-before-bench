@@ -25,6 +25,9 @@ def palette_for(case, lane):
 
 
 def make_model(args, path):
+    if args.model in ("eden", "mundo"):
+        from .worker import Worker
+        return Worker(args.model, path, args.weights, args.steps)
     if args.model == "h3":
         from .h3 import H3
         return H3(args.endpoint, path, args.steps)
@@ -44,7 +47,8 @@ def input_hashes(data, key):
 
 
 def run_case(args, key, seed, folder):
-    size = (864, 480) if args.model == "h3" or args.full else (432, 240)
+    native = args.model in ("h3", "eden", "mundo")
+    size = (864, 480) if native or args.full else (432, 240)
     case = load(args.data, key, size, args.frames)
     lanes = ["rgb"]
     if case.ids is not None and not args.rgb_only:
@@ -61,7 +65,7 @@ def run_case(args, key, seed, folder):
                   chunk=args.chunk, history=args.history, lanes=lanes, updates=updates,
                   inputs=input_hashes(args.data, key), threshold=args.threshold,
                   history_sha256=hashlib.sha256(initial.tobytes()).hexdigest(),
-                  steps=args.steps if args.model == "h3" else None)
+                  steps=args.steps if native else None)
     dump(folder / "config.json", config)
     for lane in lanes:
         print(f"{key} seed={seed} {lane}", flush=True)

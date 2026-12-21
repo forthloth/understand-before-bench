@@ -4,7 +4,7 @@ import json
 import cv2
 import numpy as np
 
-from .media import read_video, write_video
+from .media import read_video
 from .runner import palette_for
 
 
@@ -38,21 +38,6 @@ def _motion_mae(rgb, reference):
                       / (prev.size * 255))
         prev, ref = cur, nxt
     return _mean(errors)
-
-
-def track(rgb, first):
-    """X is a proxy anchored on the first mask, without S or later labels."""
-    flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
-    grid = np.indices(first.shape, dtype=np.float32)[::-1].transpose(1, 2, 0)
-    ids = np.empty((len(rgb), *first.shape), np.uint8)
-    ids[0] = first
-    prev = _gray(rgb[0])
-    for i in range(1, len(rgb)):
-        cur = _gray(rgb[i])
-        coords = grid + flow.calc(cur, prev, None)
-        ids[i] = cv2.remap(ids[i - 1], coords, None, cv2.INTER_NEAREST)
-        prev = cur
-    return ids
 
 
 def decode(frame, palette, threshold):
@@ -131,7 +116,6 @@ def _summarize(result, lane, counts, starts, fps):
     obj = np.nonzero(visible[1:])[1] + 1
     result[f"{lane}_loss_proxy"] = _mean(majority == 0)
     result[f"{lane}_wrong_id_proxy"] = _mean((majority > 0) & (majority != obj))
-    return hit[1:][visible[1:]], majority
 
 
 def score(case, config, folder):
@@ -141,20 +125,13 @@ def score(case, config, folder):
     trace = json.loads((folder / "rgb.json").read_text())
     result = _timing(trace, len(rgb))
     result["motion_mae"] = _motion_mae(rgb, case.reference)
-    if case.ids is None:
+    if case.ids is None or "seg_a" not in config["lanes"]:
         return result
 
     truth = case.ids
     n = len(case.palette)
-    x = track(rgb, truth[0])
     del rgb
-    write_video(folder / "x.mp4", case.palette[x])
-    counts = np.stack([_confusion(a, b, n) for a, b in zip(truth, x)])
-    del x
-    result["x_tracker"] = "DIS optical flow proxy"
     result["id_names"] = list(case.names)
-    starts = [r["start"] for r in trace[1:]]
-    x_hit, x_majority = _summarize(result, "x", counts, starts, config["fps"])
     result["static_miou"] = _miou(sum(_confusion(a, truth[0], n) for a in truth[1:]))
 
     for lane in ("seg_a", "seg_b"):
@@ -173,15 +150,10 @@ def score(case, config, folder):
         result[f"{lane}_nearest_miou"] = _miou(raw_counts)
         counts = np.stack([_confusion(a, b, n) for a, b in zip(truth, pred)])
         starts = [r["start"] for r in json.loads((folder / f"{lane}.json").read_text())[1:]]
-        hit, majority = _summarize(result, lane, counts, starts, config["fps"])
+        _summarize(result, lane, counts, starts, config["fps"])
         result[f"{lane}_boundary_f"] = _boundary_f(truth, pred, n)
         if lane == "seg_a":
             seg_a = pred
-            both_wrong = ~hit & ~x_hit
-            result.update(both_correct=_mean(hit & x_hit), seg_only=_mean(hit & ~x_hit),
-                          x_only=_mean(~hit & x_hit), both_wrong=_mean(both_wrong),
-                          both_wrong_same_code=_mean(both_wrong & (majority == x_majority)),
-                          both_wrong_diff_code=_mean(both_wrong & (majority != x_majority)))
         else:
             result["ab_miou"] = _miou(sum(_confusion(a, b, n) for a, b in zip(seg_a[1:], pred[1:])))
     return result

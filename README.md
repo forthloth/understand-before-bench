@@ -1,6 +1,8 @@
 # Understand Before Bench
 
-评测同时使用参考视频、历史帧和文字的流式视频生成模型。一个 CodeVideoBench 样本和一个种子构成一组实验。对有标注的场景，独立生成一次 RGB、一次分割 A、一次换色分割 B，检查感知和渲染的身份错误是否发生在相同位置。
+[机器人实验室三模型实测](https://understand-before-bench.pages.dev/) · [逐项指标 CSV](https://understand-before-bench.pages.dev/metrics.csv)
+
+评测同时使用参考视频、历史帧和文字的流式视频生成模型。一个 CodeVideoBench 样本和一个种子构成一组实验。对有标注的场景，独立生成一次 RGB、一次分割 A、一次换色分割 B。身份指标只衡量分割结果。通过同步视频核对 RGB 渲染和分割表现。
 
 ## 跑通第一条样本
 
@@ -53,6 +55,39 @@ ubb audit-h3 "$UBB_HOME/outputs/robot-h3"
 
 6 步用于流程验证，正式比较应固定采样步数、分辨率、种子和分块协议。`--steps` 默认 20。`--rgb-only` 单独运行 RGB。`--chunk 124` 对完整样本提供整段参考。H3 每块都承担最短时长的推理成本，小块会显著增加总计算量。
 
+## 三模型对比
+
+先导实验使用 `robotics_simulation_01_a`，种子 123，24 fps，864×480。每条轨迹的两个请求各接收 62 帧，种子依次为 123 和 185。三套模型读取同一个原始提示词，使用各自的条件编码方式。后半段只使用本模型同轨前半段的生成历史。每个模型共发出六次请求。
+
+| 模型 | 参考时间轴 | 跨块历史 | 计算设置 |
+|---|---|---|---|
+| MiniMax-H3 Ref2VA | 补到 107 帧，提交前 62 帧 | 两张参考图 | 常驻服务，6 步 |
+| [EdenLive 5B](docs/eden.md) | 原生 65 帧，续写时跳过锚点，按潜帧采样参考 | 末帧 | 块内自回归，每个潜帧块 4 步 |
+| [Mundo-H3](docs/mundo.md) | 补到 73 帧，提交前 62 帧 | 两张上下文图 | H3 合并 Mundo LoRA，6 步 |
+
+先按上表链接准备两个环境。下例复用上节的 `robot-h3`，若共用一张卡，先释放该服务占用的显存。模型原始权重、测试输入和实验输出均放在 Git 仓库外。
+
+```bash
+out="$UBB_HOME/outputs"
+ubb run --model eden --name robot-eden --steps 4 --chunk 62 --history 2 --seed 123
+ubb run --model mundo --name robot-mundo --steps 6 --chunk 62 --history 2 --seed 123
+ubb audit-worker "$out/robot-eden"
+ubb audit-worker "$out/robot-mundo"
+ubb compare "$out/robot-h3" "$out/robot-eden" "$out/robot-mundo" --dest "$out/robot-compare"
+```
+
+`audit-worker` 检查逐块实参、参考像素、历史帧和计分用分割数组。`compare` 接受三个单样本目录，核对原始文件哈希、初始条件、种子、阈值、分块时序和任务文本。新建的对比目录包含独立的 `index.html`、11 个视频、`metrics.csv`、配置、指标、时序和可用的核验记录。直接打开 HTML 即可离线对照。每次生成使用新的输出目录。
+
+本次 EdenLive 和 Mundo 逐块启动进程，计时含权重加载。H3 沿用常驻服务测量。分块等待和推理耗时反映当前部署，单样本结果不用于推断实时性能或总体排名。
+
+### 更新网站
+
+在已登录目标 Cloudflare 账户的环境中，用 Wrangler 将 `compare` 的产出单独上传到现有 Pages 项目。GitHub 只同步代码。发布前检查样本、提示词和模型输出是否适合公开展示。
+
+```bash
+wrangler pages deploy "$out/robot-compare" --project-name understand-before-bench --branch main
+```
+
 ## 流式接口
 
 ```bash
@@ -95,15 +130,15 @@ class MySession:
 |---|---|
 | `config.json` | 输入哈希、帧数、尺寸、种子、阈值和分块设置 |
 | `rgb.mp4`、`seg_a.mp4`、`seg_b.mp4` | 三条独立生成轨迹。分割评分读取同名 `.npy`，避免预览视频二次压缩 |
-| `reference.mp4`、`gt.mp4`、`x.mp4` | 参考视频、可见身份真值 G、RGB 光流跟踪 X |
+| `reference.mp4`、`gt.mp4` | 参考视频、可见身份真值 G |
 | `rgb.json`、`seg_a.json`、`seg_b.json` | 每块半开区间、种子、文字、历史长度、生成耗时和模拟帧龄 |
-| `scores.json` | 逐 ID、跨块、遮挡恢复及感知与渲染联合诊断 |
-| `rgb/`、`seg_a/`、`seg_b/` | H3 专用，按块保存实际请求、历史 PNG、参考片、服务回执与原始生成片 |
+| `scores.json` | 逐 ID 交并比、跨块、重现恢复、换色一致性、运动误差与计时 |
+| `rgb/`、`seg_a/`、`seg_b/` | 按块保存实际请求与原始结果。H3 使用图片和视频，EdenLive 与 Mundo 保存无损 NumPy 数组 |
 
 - **G 对 S**。排除首帧，逐个前景 ID 跨时累计交并，再对有效 ID 等权平均。报告最近色和颜色距离阈值两种口径，`--threshold 64` 沿用先导分析，需在开发集固定。`static_miou` 始终使用首帧。边界 F 容差为画面对角线的 0.5%。
 - **A 对 B**。B 循环置换首帧前景配色，两个对象时即互换，使用同样的提示词和分块种子。按首帧映射解码，始终保持 ID 固定。两种配色完全一致也可能同时跟错。
-- **G 对 X**。用首帧标注初始化，之后只看生成 RGB，用 DIS 光流传播标签。`wrong_id_proxy`、`loss_proxy` 根据真值可见区域内过半数的标签统计。该代理会受到初始位置偏差和跟踪漂移影响，身份结论需结合盲评。
-- **S 对 X**。每个可见对象每帧按同 ID 的 IoU ≥ 0.5 计命中。统计双方正确、仅 A 正确、仅 X 正确、双方错误。跨块取后续各块首帧，恢复率取完全消失再出现后半秒内的可见帧，按事件等权。可见性变化也可能由出画造成。
+- **分割误差**。在每帧每个可见对象的真值区域内，超过半数像素被分给其他同一身份时计为 `wrong_id_proxy`，超过半数被分给背景时计为 `loss_proxy`。
+- **跨块和重现**。每个可见对象每帧按同 ID 的 IoU ≥ 0.5 计命中。跨块取后续各块首帧，恢复率取完全消失再出现后半秒内的可见帧，按事件等权。可见性变化也可能由出画造成。
 - **效率**。`rgb_fps` 只计 RGB 各次 `generate()` 调用，含适配器编解码、服务等待与传输。`ttff_s` 和 `age_p95_ms` 用 24 fps 输入时钟及实测串行调用耗时模拟，未连接真实显示设备。`evaluation_s` 单独计分。`motion_mae` 比较相邻帧灰度变化图，不代表主观画质。
 
 ## 仓库结构
@@ -114,9 +149,12 @@ understand-before-bench/
     cli.py, runner.py       命令行与实验编排
     data.py, media.py       样本、标注、视频编码
     stream.py               分块、历史、指令、计时
-    flow.py, h3.py          模型适配器
+    flow.py, h3.py          CPU 基线与 H3 服务适配器
+    worker.py               隔离环境的文件接口
+    eden.py, mundo.py       EdenLive 和 Mundo 推理
     metrics.py, audit.py    评测和请求校验
-    report.py               HTML、CSV、JSON
+    report.py, compare.py   单次运行报告和三模型同步对比
+  docs/                     两个独立推理环境与复现命令
   tools/                    程序场景标注
   scripts/                  H3 单卡服务
   examples/                 动态指令

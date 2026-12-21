@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 
 from ubb.data import Case
-from ubb.metrics import _confusion, _miou, _recovery, _summarize, _timing, decode, score, track
+from ubb.metrics import _confusion, _miou, _recovery, _summarize, _timing, decode, score
 from ubb.runner import palette_for
 
 
@@ -32,23 +32,16 @@ class MetricsTests(unittest.TestCase):
         tie = np.uint8([[1, 2, 2, 2]])
         counts = np.stack([_confusion(gt, p, 3) for p in (gt, pred, tie)])
         result = {}
-        _, majority = _summarize(result, "x", counts, [1], 24)
-        np.testing.assert_array_equal(majority, [0, 1, -1, 2])
-        self.assertEqual(result["x_wrong_id_proxy"], 0.25)
-        self.assertEqual(result["x_loss_proxy"], 0.25)
-        self.assertEqual(result["x_cross_chunk"], 0.0)
+        _summarize(result, "seg_a", counts, [1], 24)
+        self.assertEqual(result["seg_a_wrong_id_proxy"], 0.25)
+        self.assertEqual(result["seg_a_loss_proxy"], 0.25)
+        self.assertEqual(result["seg_a_cross_chunk"], 0.0)
 
     def test_recovery_requires_previous_sighting(self):
         visible = np.array([0, 1, 1, 0, 1, 1, 1], bool)[:, None]
         hit = np.array([0, 1, 1, 0, 0, 1, 1], bool)[:, None]
         self.assertIsNone(_recovery(visible[:3], hit[:3], 2))
         self.assertEqual(_recovery(visible, hit, 2), 0.5)
-
-    def test_tracker_never_sees_future_rgb(self):
-        frames = np.random.default_rng(3).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
-        first = (frames[0, :, :, 0] > 127).astype(np.uint8)
-        prefix = track(frames[:3], first)
-        np.testing.assert_array_equal(prefix, track(frames, first)[:3])
 
     def test_timing_rejects_missing_frames(self):
         trace = [dict(start=0, end=2, seconds=0.1, ready_s=0.15, age_ms=[150, 100])]
@@ -77,10 +70,12 @@ class MetricsTests(unittest.TestCase):
                     frames = palette_for(case, lane)[ids]
                     frames[0] = 0
                     np.save(folder / f"{lane}.npy", frames)
-            with patch("ubb.metrics.read_video", return_value=rgb), patch("ubb.metrics.write_video"):
+            with patch("ubb.metrics.read_video", return_value=rgb):
                 result = score(case, config, folder)
+            self.assertFalse((folder / "x.mp4").exists())
         json.dumps(result, allow_nan=False)
-        for name in ("seg_a_miou", "seg_b_miou", "ab_miou", "both_correct", "seg_a_boundary_f"):
+        for name in ("seg_a_miou", "seg_b_miou", "ab_miou", "seg_a_boundary_f"):
             self.assertEqual(result[name], 1.0, name)
         self.assertEqual(result["chunk_count"], len(rgb))
-        self.assertIsNone(result["x_recovery"])
+        self.assertIsNone(result["seg_a_recovery"])
+        self.assertFalse(any(k.startswith(("x_", "both_", "seg_only")) for k in result))
