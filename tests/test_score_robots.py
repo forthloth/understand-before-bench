@@ -4,10 +4,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import cv2
 import numpy as np
 
-from tools.long_robots import events, PALETTE
-from tools.score_long_robots import frames, score
+from tools.long_robots import events, GAPS, PALETTE, Scene
+from tools.score_long_robots import appearance_test, contrast, frames, onset, paired_summary, score
 from ubb.media import dump, read_video, write_video
 
 
@@ -32,31 +33,42 @@ class RobotScoring(unittest.TestCase):
             (data / "labels").mkdir()
             for route in ("straight", "cross"):
                 event = events(1, route)
-                event.update(frames=40, width=64, height=32, hide_frame=2,
-                             exit_frame=26, fully_visible_frame=27)
+                event.update(frames=80, width=64, height=32, hide_frame=42,
+                             exit_frame=66, fully_visible_frame=67)
                 key = event["case"]
                 case = data / "Cases" / key
                 case.mkdir(parents=True)
                 dump(case / "events.json", event)
-                ids = np.zeros((40, 32, 64), np.uint8)
-                ids[:2, :, :32] = 1
-                ids[:2, :, 32:] = 2
-                ids[26:, :, :32], ids[26:, :, 32:] = event["exit_ids"]
+                ids = np.zeros((80, 32, 64), np.uint8)
+                ids[0, :, :32] = 1
+                ids[0, :, 32:] = 2
+                ids[1:42, :, :32], ids[1:42, :, 32:] = event["exit_ids"]
+                ids[66:, :, :32], ids[66:, :, 32:] = event["exit_ids"]
                 np.savez_compressed(data / "labels" / f"{key}.npz", ids=ids, palette=PALETTE)
                 clip = PALETTE[ids]
+                cv2.imwrite(str(case / "reference.png"), clip[0, :, :, ::-1])
                 root = data / "run" / key
-                write_lane(root / "rgb", clip, 28)
-                clip[0] = clip[26] = clip[39] = 0
-                clip[2] = PALETTE[1]
+                rgb = clip.copy()
                 if route == "straight":
-                    clip[27] = 0
+                    rgb[71:77] = PALETTE[3 - ids[71:77]]
+                write_lane(root / "rgb", rgb, 68)
+                clip[0] = clip[66] = clip[79] = 0
+                clip[42] = PALETTE[1]
+                if route == "straight":
+                    clip[67] = 0
                 else:
-                    clip[28] = PALETTE[3 - ids[28]]
-                    clip[29] = (0, 255, 0)
-                write_lane(root / "seg_a", clip, 30)
+                    clip[68] = PALETTE[3 - ids[68]]
+                    clip[69] = (0, 255, 0)
+                write_lane(root / "seg_a", clip, 70)
             result = score(data, data / "run", 1)
             json.dumps(result, allow_nan=False)
             self.assertEqual(result["paired_both_correct_rate"], 9 / 12)
+            comparison = result["comparison"]
+            self.assertEqual(comparison["pre"]["both"], 12)
+            self.assertEqual(comparison["post"]["rgb"], .5)
+            self.assertEqual(comparison["post"]["seg_only"], 6)
+            self.assertEqual(comparison["post"]["rgb_only"], 3)
+            self.assertTrue(comparison["candidate"])
             straight = result["routes"]["straight"]["seg_a"]
             self.assertEqual(straight["both_correct_rate"], 11 / 12)
             self.assertEqual(straight["recovery_majority_rate"]["missing"], 1 / 12)
@@ -68,6 +80,34 @@ class RobotScoring(unittest.TestCase):
             self.assertEqual(cross["seg_a"]["recovery_majority_rate"]["off_palette"], 1 / 12)
             self.assertEqual(cross["rgb"]["1"]["expected"], 1)
             self.assertEqual(cross["rgb"]["2"]["expected"], 1)
+
+    def test_template_translation_and_wrong_paint(self):
+        scene = Scene()
+        for gap in GAPS:
+            event = events(gap, "cross")
+            frame, ids = scene.draw(event, 0, personalized=True)
+            templates = {k: frame[ids == k] for k in (1, 2)}
+            for i in (event["hide_frame"] - 36, event["hide_frame"] - 25, 1929, 1940):
+                frame, ids = scene.draw(event, i, personalized=True)
+                for k in (1, 2):
+                    pixels = frame[ids == k]
+                    test = appearance_test(k, pixels, templates)
+                    self.assertTrue(test["hit"])
+                    self.assertEqual(test["symbol_agreement"], 1)
+                    self.assertFalse(appearance_test(3 - k, pixels, templates)["hit"])
+
+    def test_onset_requires_controls_and_consecutive_bins(self):
+        good = [True] * 12
+        baseline = paired_summary(good, good)
+        separated = paired_summary(good, [False] * 4 + good[:8])
+        failed = contrast(separated, paired_summary(good, [False] * 12))
+        self.assertFalse(failed["eligible"])
+        normal = contrast(baseline, baseline)
+        hit = contrast(baseline, separated)
+        self.assertIsNone(onset({1: normal, 4: hit, 8: hit}))
+        self.assertIsNone(onset({1: failed, 2: hit, 4: hit}))
+        self.assertIsNone(onset({1: hit, 2: normal, 4: hit}))
+        self.assertEqual(onset({1: normal, 2: hit, 4: hit}), 2)
 
     def test_reject_changed_and_incomplete_chunks(self):
         with tempfile.TemporaryDirectory() as tmp:

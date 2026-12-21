@@ -140,7 +140,7 @@ def history_frame(pieces, index):
 
 def share(parent, destination):
     source = parent / "chunks" / destination.name
-    if source.is_symlink() or not (source / "committed.json").is_file():
+    if not (source / "committed.json").is_file():
         raise ValueError(f"Expected a committed baseline chunk at {source}")
     if not destination.is_symlink():
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -148,6 +148,36 @@ def share(parent, destination):
                                target_is_directory=True)
     if destination.resolve() != source.resolve():
         raise ValueError(f"Unexpected prefix link: {destination}")
+
+
+def prefix_candidates(output, root, cfg):
+    """Only identical conditions on completed trajectories from this run are eligible."""
+    fields = ("seed", "chunk", "steps", "fps", "size", "lane", "model", "text", "policy", "first_sha256")
+    result = []
+    for parent in sorted(output.glob("*/" + cfg["lane"])):
+        if parent == root or not (parent / "progress.json").exists():
+            continue
+        if json.loads((parent / "progress.json").read_text())["state"] != "complete":
+            continue
+        other = json.loads((parent / "config.json").read_text())
+        if all(other[k] == cfg[k] for k in fields):
+            result.append(parent)
+    return result
+
+
+def match_prefix(candidates, chunk, indices):
+    reference, history = pixels(chunk.reference), pixels(chunk.history)
+    compatible = []
+    for candidate in candidates:
+        path = candidate / "chunks" / f"{chunk.start:05d}" / "committed.json"
+        if not path.is_file():
+            continue
+        row = json.loads(path.read_text())
+        if (row["reference_sha256"], row["history_sha256"], row["history_indices"],
+                row["seed"], row["start"], row["end"]) == (
+                reference, history, indices, chunk.seed, chunk.start, chunk.start + len(chunk.reference)):
+            compatible.append(candidate)
+    return compatible
 
 
 def encode(path, pieces):
@@ -203,6 +233,8 @@ def run(args):
     record(config, cfg)
     history, indices = first[None], []
     pieces, samples = [], {}
+    candidates = (prefix_candidates(args.output, root, cfg)
+                  if getattr(args, "reuse_prefix", False) and fork is None else [])
     expected = folder / "source.json"
     for start, clip, total in blocks(folder / "code_video.mp4", args.chunk):
         if expected.exists() and total != json.loads(expected.read_text())["frames"]:
@@ -227,7 +259,22 @@ def run(args):
             record(root / "retrieval.json", choice)
         task = "rgb" if lane == "rgb" else "seg"
         chunk = Chunk(start, clip, history, text, args.seed + start, task)
+        if candidates:
+            candidates = match_prefix(candidates, chunk, indices)
+            if directory.is_symlink():
+                targets = [(p / "chunks" / directory.name).resolve() for p in candidates]
+                if directory.resolve() not in targets:
+                    raise ValueError(f"Unverified prefix: {directory}")
+                shared = True
+            elif directory.exists():
+                candidates = []
+            elif candidates:
+                share(candidates[0], directory)
+                shared = True
         output, row = commit(model, chunk, indices, shared=shared)
+        if shared:
+            row = dict(row, reused_from=str(directory.resolve().relative_to(args.output.resolve()
+                       if fork is None else args.fork_from.resolve())))
         pieces.append((directory, row))
         end = row["end"]
         history = (output[-2:].copy() if len(output) >= 2
@@ -239,7 +286,7 @@ def run(args):
     encode(root / f"{lane}.mp4", pieces)
     record(root / "trace.json", [row for _, row in pieces])
     info.update(state="complete", updated=time.time(), seconds=sum(row["seconds"] for _, row in pieces),
-                new_block_seconds=sum(row["seconds"] for _, row in pieces if row["start"] >= (fork or 0)))
+                new_block_seconds=sum(row["seconds"] for _, row in pieces if "reused_from" not in row))
     record(root / "progress.json", info)
 
 
@@ -256,6 +303,8 @@ def main():
     parser.add_argument("--fork-from", type=Path, help="Completed recent_2 output root")
     parser.add_argument("--fork-at", type=int, help="First frame of the block to intervene on")
     parser.add_argument("--min-age", type=int, default=60, help="Minimum age in seconds at the query frame")
+    parser.add_argument("--reuse-prefix", action="store_true",
+                        help="Share fully matching prefix blocks from completed same-lane baselines")
     run(parser.parse_args())
 
 

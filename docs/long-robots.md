@@ -15,3 +15,51 @@ python tools/long_robots.py --data ../ubb-storage/long-robots --gaps 1 2 4 8 16 
 每条样本的 `Cases/<key>/events.json` 使用从零开始的帧号。`route_start_frame` 到 `common_from_frame` 之间出现不同轨迹。`[hide_frame, exit_frame)` 是完全遮挡区间，`exit_frame` 为首次重现，`fully_visible_frame` 为两台机器人全部可见的首帧。`entry_ids` 和 `exit_ids` 按从左到右给出身份。`labels/<key>.npz` 的 `ids` 存储逐像素可见身份，0 为背景，1 为三角标记，2 为圆形标记。
 
 评测时，需让同一模型、采样种子、历史长度和分块策略分别处理两条完整路线。直行组正确出口顺序为 `[1,2]`，交叉组为 `[2,1]`。固定猜测一种左右顺序即可答对其中一条，建议另报两条同时正确的比例。`events.json` 和身份真值只用于评测。按片段提供条件时，首个重现块包含多少段内未来参考也需要记录。
+
+## 七档配对实验
+
+当 RGB 重现失败时，同一模型在分割任务下能否保持先前赋予的身份？[同步对照页](https://understand-before-bench.pages.dev/robots/)按遮挡时长比较两个任务。程序合成的样本沿用 CodeVideoBench 数据布局。每档包括两条路线，每条路线独立生成分割 `seg_a` 和 `rgb`，共 28 条。固定 MiniMax-H3、6 步、种子 123、每块 120 帧。首块分别使用 ID 图和外观图。后续块只收到本轨道最近两张生成帧、任务提示词与当前中性参考块。首个重现块覆盖 80 到 85 秒，块内最多可见未来 119 帧。
+
+在仓库根目录执行，使用已启用的 `UBB_H3` 服务和先前生成的 `data` 目录。尽量在生成端完成打分，避免视频解码器差异影响哈希。
+
+```bash
+set -e
+data=../ubb-storage/long-robots
+run=../ubb-storage/outputs/robots
+for gap in 64 1 2 4 8 16 32
+do
+  tag=$(printf '%02d' "$gap")
+  for route in straight cross
+  do
+    for lane in seg_a rgb
+    do
+      python -m ubb.long_run --data "$data" --output "$run" \
+        --case "long_robots_${tag}s_${route}" --lane "$lane" \
+        --chunk 120 --steps 6 --seed 123 --reuse-prefix
+    done
+  done
+  python -m tools.score_long_robots --data "$data" --run "$run" \
+    --gap "$gap" --output "$run/robots-$tag-scores.json"
+done
+python -m tools.robot_web_media --data "$data" --output "$run/public"
+python -m tools.robot_report --run "$run" --cache "$run/mosaics" --dest "$run/web/robots"
+```
+
+`--reuse-prefix` 只查同一运行目录中的已完成基线。模型、任务、初始图、采样参数一致时，按块核对参考像素、历史像素、索引、种子、提示和输出哈希，复用连续相同的前缀并记入 `trace.json` 的 `reused_from`。条件分歧后各自推理。共用前缀的轨迹存在相关性。恢复中断任务时请保留父轨迹和符号链接。
+
+## 评分
+
+记完全遮挡首帧为 `h`，遮挡前窗口为 `[h−36, h−24)`，重现窗口为 `[1929, 1941)`。两个窗口均含 12 个完全可见帧，逐帧测试两台机器人。联合指标要求同一时间偏移下两条路线的两台机器人全部通过。同时报告每条路线，区分固定猜左右顺序与随历史改变的行为。
+
+| 读数 | 条件 |
+|---|---|
+| 分割身份 | 在每个输出像素上按首帧固定色最近邻解码，RGB 欧氏距离上限 64。两台机器人各自的同 ID IoU 至少 0.5，且正确颜色覆盖 GT 区域超过一半。 |
+| RGB 外观代理 | 按 GT 可见轮廓对齐首帧模板。红或蓝通道领先其他两通道至少 45 记为对应涂装。期望色覆盖率至少达到首帧的一半且多于相反色，RGB 平均绝对误差小于与另一台机器人模板的误差。 |
+| 额外诊断 | 单列错误 ID、近黑缺失、调色板外像素、遮挡期间误画前景、胸标匹配等。两份首帧模板的白色区域不同处用于核对胸标，三个通道均至少 210 视作白色。该值不参与外观阈值。 |
+| 配对结果 | 同时通过、仅分割通过、仅 RGB 通过、全部失败的帧数。两路通过率之差以百分点报告，另报遮挡后相对遮挡前的差值变化。 |
+
+探索性起点要求遮挡前至少 9/12 帧同时通过，遮挡后分割通过率高出 RGB 至少 25 个百分点，且差值较遮挡前增加至少 25 个百分点。要求连续两档满足，取较短一档。更短档缺测或未通过遮挡前检查时，起点暂不判定。仅最长一档出现差异时可以报告该点，无法判断持续性。每个种子只有一对路线，12 帧在时间上相关，判据不代表统计显著性。
+
+重现时间固定为 80 秒，较长的遮挡对应更早的分流与较短的可见历史。两帧历史在完全遮挡期可能已不含身份线索。位置漂移会同时降低两项得分。分割与 RGB 有不同条件、提示和生成历史，测到的是两个任务的行为差异，无法直接判断单次 RGB 推理内部是否保留身份。
+
+网页仅使用显示副本，评分读取通过哈希校验的原始块。`tools.robot_report` 可以在部分生成时执行。两条路线完成后再加入该档分数，其他档保持空缺。短预览可放在 `preview/<case>/<lane>.mp4`，只显示已有的帧，不进入评分。四个画面由同一条合成视频解码，便于同步跳转、逐帧对照。

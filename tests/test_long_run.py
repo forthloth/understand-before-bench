@@ -63,7 +63,8 @@ class LongRunTest(unittest.TestCase):
             self.assertEqual(generate.call_count, 6)
             branch = args.output / "trial/rgb"
             trace = json.loads((branch / "trace.json").read_text())
-            self.assertEqual(trace[:2], json.loads((base / "trace.json").read_text())[:2])
+            self.assertEqual([{k: v for k, v in row.items() if k != "reused_from"} for row in trace[:2]],
+                             json.loads((base / "trace.json").read_text())[:2])
             self.assertEqual(trace[2]["history_indices"], [0, 7])
             self.assertEqual(trace[3]["history_indices"], [10, 11])
             input_frame = cv2.imread(str(branch / "chunks/00008/history_1.png"))[:, :, ::-1]
@@ -82,3 +83,27 @@ class LongRunTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Checkpoint changed"):
                 long_run.run(args)
             self.assertEqual(generate.call_count, 6)
+
+    def test_common_prefix_is_verified_and_stops_at_first_difference(self):
+        with TemporaryDirectory() as tmp, \
+                patch.object(long_run.H3, "call", return_value={"data": [{"id": "test-h3"}]}), \
+                patch.object(long_run.H3, "generate", autospec=True, side_effect=fake_generate) as mock:
+            root = Path(tmp)
+            args = Namespace(data=root, lane="rgb", chunk=4, steps=6, seed=123, endpoint="local",
+                             output=root / "run", fork_at=None, fork_from=None, reuse_prefix=True)
+            for key, value in (("a", 0), ("b", 255), ("c", 255)):
+                source = root / "Cases" / key
+                source.mkdir(parents=True)
+                video = np.zeros((12, 32, 32, 3), dtype=np.uint8)
+                video[5] = value
+                write_video(source / "code_video.mp4", video)
+                cv2.imwrite(str(source / "reference.png"), video[0])
+                (source / "prompt.txt").write_text("Move")
+                args.case = key
+                long_run.run(args)
+            self.assertEqual(mock.call_count, 5)
+            trace = json.loads((args.output / "b/rgb/trace.json").read_text())
+            self.assertEqual(["reused_from" in row for row in trace], [True, False, False])
+            long_run.run(args)
+            self.assertEqual(mock.call_count, 5)
+            self.assertTrue((args.output / "c/rgb/chunks/00004").is_symlink())

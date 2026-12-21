@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import zipfile
 
+import cv2
 import numpy as np
 
 if __package__ in (None, ""):
@@ -13,6 +14,7 @@ if __package__ in (None, ""):
 
 from ubb.media import dump, read_video
 from ubb.metrics import _confusion, _ious, _miou, decode
+from tools.long_robots import GAPS
 
 
 WINDOW = 12
@@ -55,7 +57,7 @@ def masks(path, event):
             yield np.frombuffer(stream.read(height * width), dtype).reshape(height, width)
 
 
-def inspect_target(obj, truth, counts, seg, rgb):
+def inspect_target(obj, truth, counts, seg):
     """Separate wrong ID, missing (near black), and rejected off-palette colors."""
     region = truth == obj
     total = counts[obj].sum()
@@ -64,11 +66,68 @@ def inspect_target(obj, truth, counts, seg, rgb):
     missing = (np.square(seg[region].astype(np.int32)).sum(axis=1) <= RADIUS ** 2).sum()
     categories = {"correct_color": counts[obj, obj], "wrong_id": counts[obj, 3 - obj],
                   "missing": missing, "off_palette": counts[obj, 0] - missing}
-    votes = {k: float(v / total) for k, v in categories.items()}
-    r, g, b = rgb[region].astype(np.int16).T
+    return {k: float(v / total) for k, v in categories.items()}
+
+
+def colors(obj, pixels):
+    r, g, b = pixels.astype(np.int16).T
     red = float(np.mean(r - np.maximum(g, b) >= DOMINANCE))
     blue = float(np.mean(b - np.maximum(r, g) >= DOMINANCE))
-    return votes, dict(red=red, blue=blue, valid=red + blue, expected=red if obj == 1 else blue)
+    return dict(red=red, blue=blue, valid=red + blue, expected=red if obj == 1 else blue)
+
+
+def appearance_test(obj, pixels, templates):
+    # The silhouettes translate without rotation or scale in both evaluation windows.
+    own, other = templates[obj], templates[3 - obj]
+    if not len(pixels) or pixels.shape != own.shape or own.shape != other.shape:
+        raise ValueError("Expected both fully visible robots in scoring window")
+    observed = colors(obj, pixels)
+    initial = colors(obj, own)["expected"]
+    if not initial:
+        raise ValueError("Missing initial paint")
+    mae = float(cv2.norm(pixels, own, cv2.NORM_L1) / (255 * pixels.size))
+    alt = float(cv2.norm(pixels, other, cv2.NORM_L1) / (255 * pixels.size))
+    paint = observed["expected"]
+    # Only the chest emblems differ in white ink between the two templates.
+    def white(image):
+        return (image >= 210).all(axis=1)
+    mark = white(own) != white(other)
+    evidence = white(pixels)[mark] == white(own)[mark]
+    symbol = float(evidence.mean()) if evidence.size else .5
+    hit = paint >= initial / 2 and paint > observed["valid"] - paint and mae < alt
+    return dict(**observed, initial=initial, mae=mae, alternate_mae=alt,
+                symbol_agreement=symbol, hit=bool(hit))
+
+
+def paired_summary(seg, rgb):
+    if len(seg) != WINDOW or len(rgb) != WINDOW:
+        raise ValueError("Incomplete paired window")
+    a, b = np.asarray(seg, bool), np.asarray(rgb, bool)
+    return dict(seg=float(a.mean()), rgb=float(b.mean()),
+                delta_pp=100 * (int(a.sum()) - int(b.sum())) / WINDOW,
+                both=int((a & b).sum()), seg_only=int((a & ~b).sum()),
+                rgb_only=int((~a & b).sum()), neither=int((~a & ~b).sum()))
+
+
+def contrast(pre, post):
+    # Preserve the observed post gap even if the pre-occlusion control failed.
+    net = post["delta_pp"] - pre["delta_pp"]
+    valid = pre["both"] >= 9
+    return dict(pre=pre, post=post, net_pp=net, eligible=valid,
+                candidate=valid and post["delta_pp"] >= 25 and net >= 25)
+
+
+def onset(results):
+    """Consecutive bins, in increasing order. Never bridge missing or invalid controls."""
+    prior = None
+    for gap in GAPS:
+        trial = results.get(gap)
+        if not trial or not trial["eligible"]:
+            return None
+        if trial["candidate"] and prior:
+            return prior
+        prior = gap if trial["candidate"] else None
+    return None
 
 
 def average(rows):
@@ -83,15 +142,21 @@ def score_route(data, run, event):
     if palette.shape != (3, 3) or palette[0].any():
         raise ValueError(f"{key}: expected black and two ID colors")
     hide, exit_at, first = (event[k] for k in ("hide_frame", "exit_frame", "fully_visible_frame"))
-    if not 0 < hide < exit_at <= first <= event["frames"] - WINDOW:
+    before = hide - event["fps"] - WINDOW
+    if not 0 < before < hide < exit_at <= first <= event["frames"] - WINDOW:
         raise ValueError(f"{key}: invalid recovery window")
+    image = cv2.imread(str(data / "Cases" / key / "reference.png"))
+    if image is None or image.shape[:2] != (event["height"], event["width"]):
+        raise ValueError(f"{key}: invalid appearance template")
     full = np.zeros((3, 3), np.int64)
     recovery = np.zeros_like(full)
-    hits, votes, hidden = [], [], []
-    appearance = {1: [], 2: []}
+    votes, hidden = [], []
+    windows = {name: dict(seg=[], rgb=[]) for name in ("pre", "post")}
+    appearance = {name: {1: [], 2: []} for name in windows}
     lanes = [frames(run / key / lane, event) for lane in ("seg_a", "rgb")]
     for i, (truth, seg, rgb) in enumerate(zip(masks(labels, event), *lanes, strict=True)):
         if not i:
+            templates = {obj: image[truth == obj][:, ::-1].copy() for obj in (1, 2)}
             continue
         _, pred = decode(seg, palette, RADIUS)
         counts = _confusion(truth, pred, 3)
@@ -100,14 +165,19 @@ def score_route(data, run, event):
             if counts[1:].any():
                 raise ValueError(f"{key}: visible GT during gap at {i}")
             hidden.append(np.count_nonzero(pred) / pred.size)
-        if first <= i < first + WINDOW:
-            recovery += counts
+        if before <= i < before + WINDOW or first <= i < first + WINDOW:
+            phase = "pre" if i < hide else "post"
+            current = []
             for obj in (1, 2):
-                vote, colors = inspect_target(obj, truth, counts, seg, rgb)
-                votes.append(vote)
-                appearance[obj].append(colors)
-            hits.append(bool(np.all(_ious(counts) >= .5)) and
-                        all(v["correct_color"] > .5 for v in votes[-2:]))
+                current.append(inspect_target(obj, truth, counts, seg))
+                appearance[phase][obj].append(appearance_test(obj, rgb[truth == obj], templates))
+            windows[phase]["seg"].append(bool(np.all(_ious(counts) >= .5)) and
+                                         all(v["correct_color"] > .5 for v in current))
+            windows[phase]["rgb"].append(all(rows[-1]["hit"] for rows in appearance[phase].values()))
+            if phase == "post":
+                recovery += counts
+                votes.extend(current)
+    hits = windows["post"]["seg"]
     majority = {k: float(np.mean([v[k] > .5 for v in votes])) for k in votes[0]}
     majority["mixed"] = sum(max(v.values()) <= .5 for v in votes) / len(votes)
     seg_stats = dict(both_correct_rate=float(np.mean(hits)), both_correct=hits,
@@ -115,8 +185,10 @@ def score_route(data, run, event):
                      recovery_pixel_fraction=average(votes), recovery_majority_rate=majority,
                      hidden_foreground_fraction=float(np.mean(hidden)),
                      hidden_any_foreground_rate=float(np.mean(np.array(hidden) > 0)))
-    return dict(case=key, seg_a=seg_stats,
-                rgb={str(obj): average(rows) for obj, rows in appearance.items()})
+    return dict(case=key, seg_a=seg_stats, windows=windows,
+                comparison=contrast(**{k: paired_summary(**v) for k, v in windows.items()}),
+                rgb={str(obj): average(rows) for obj, rows in appearance["post"].items()},
+                rgb_pre={str(obj): average(rows) for obj, rows in appearance["pre"].items()})
 
 
 def score(data, run, gap):
@@ -129,20 +201,26 @@ def score(data, run, gap):
         if event["exit_frame"] - event["hide_frame"] != gap * event["fps"]:
             raise ValueError(f"{key}: inconsistent gap")
         events[route] = event
-    for field in ("fps", "frames", "width", "height", "exit_frame", "fully_visible_frame"):
+    for field in ("fps", "frames", "width", "height", "hide_frame", "exit_frame", "fully_visible_frame"):
         if events["straight"][field] != events["cross"][field]:
             raise ValueError(f"Unpaired {field}")
     routes = {route: score_route(data, run, event) for route, event in events.items()}
-    paired = np.logical_and(*(r["seg_a"]["both_correct"] for r in routes.values()))
+    windows = {phase: {lane: np.logical_and(*(r["windows"][phase][lane] for r in routes.values()))
+                       for lane in ("seg", "rgb")} for phase in ("pre", "post")}
+    paired = windows["post"]["seg"]
+    comparison = contrast(**{k: paired_summary(**v) for k, v in windows.items()})
     return dict(gap_s=gap, recovery_start=events["straight"]["fully_visible_frame"],
+                pre_start=events["straight"]["hide_frame"] - events["straight"]["fps"] - WINDOW,
+                comparison=comparison, protocol="paired-robots-v1",
                 recovery_frames=WINDOW, paired_both_correct_rate=float(paired.mean()),
                 paired_both_correct=paired.tolist(), routes=routes,
                 segmentation=f"Fixed IDs, RGB radius {RADIUS}. Both need IoU >= 0.5 and >50% "
                              "correct GT color. Full mIoU excludes frame zero and background. "
                              "Missing means near-black GT pixels. Off-palette means rejected colors.",
-                appearance=f"Recovery only. GT mask fractions with red or blue ahead by >= {DOMINANCE}. "
-                           "Valid sums both. Expected is red for 1 and blue for 2. "
-                           "These proxies cannot track motion or verify object identity.")
+                appearance=f"GT mask red/blue dominance >= {DOMINANCE}. Require >= half initial "
+                           "paint coverage, more expected than opposite paint and lower RGB MAE "
+                           "to own template. White emblem agreement is a separate diagnostic. "
+                           "Misalignment can lower these proxies for appearance.")
 
 
 def main():
@@ -154,7 +232,9 @@ def main():
     args = parser.parse_args()
     result = score(args.data, args.run, args.gap)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    dump(args.output, result)
+    tmp = args.output.with_suffix(".tmp")
+    dump(tmp, result)
+    tmp.replace(args.output)
     print(f"paired_both_correct_rate={result['paired_both_correct_rate']:.4f}")
 
 

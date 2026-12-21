@@ -57,6 +57,8 @@ ubb audit-h3 "$UBB_HOME/outputs/robot-h3"
 
 ### 长参考视频
 
+[双机器人遮挡实验](https://understand-before-bench.pages.dev/robots/)对齐参考视频、GT、分割生成和 RGB 生成。每档完全遮挡 1、2、4、8、16、32 或 64 秒，分别测试直行和交叉。见[配对指标和复现命令](docs/long-robots.md)。
+
 [长参考先导实验](docs/long-reference.md)使用连续 30 至 96 秒的参考视频，每次提供 5 秒。基线沿用同一轨道最近两张生成帧，对照组在重现时换入一张远期生成帧。入口为 `python -m ubb.long_run`，支持断点核验和复用分叉前的生成结果。三类输入分别评测场景重访、运动连续性和成对机器人身份恢复。
 
 ## 三模型对比
