@@ -115,7 +115,10 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <output></output><select aria-label="播放速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
 </nav>
 <p id="error" role="alert"></p>
-<div class="row section"><h2>重现后，身份和外观何时分离？</h2><span id="status"></span></div>
+<div class="row section"><h2>重现后，身份和外观何时分离？</h2>
+<div class="tabs" role="group" aria-label="分割身份解码方式">
+<button data-decoder="comparison">固定色</button><button data-decoder="family">红蓝色系 · 诊断</button></div>
+<span id="status"></span></div>
 <p id="summary"></p><p id="routeScore"></p>
 <svg id="chart" viewBox="0 0 700 220" role="img" aria-label="两条路线共同通过的分割身份和 RGB 外观保持率" hidden></svg>
 <table><thead><tr><th>遮挡</th><th class="wide">遮挡前均通过</th><th class="seg">分割身份</th><th class="rgb">RGB 外观</th><th>差值<br class="wide"> (pp)</th><th class="wide">仅分割通过</th><th>状态</th></tr></thead><tbody></tbody></table>
@@ -123,6 +126,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <p>相同的灰色机器人在舱门关闭前直行或交换位置。两路参考画面从完全遮挡前 2 秒起逐像素相同，出口的正确身份顺序相反。分割任务以首帧 ID 图为条件，RGB 任务以彩色外观图为条件，两路使用独立的生成历史。</p>
 <p>遮挡前取合门前 1.5 到 1 秒的 12 帧，重现后取第 1929 至 1940 帧（从 0 开始）。每帧两台机器人均需通过，同一时刻直行和交叉均通过才计入表中。差值为分割身份通过率减去 RGB 外观通过率，单位为百分点。12 帧来自同一次生成。</p>
 <p>分割按首帧固定色解码，RGB 距离上限为 64，每个 ID 的 IoU 至少为 0.5 且正确色覆盖真值区域超过一半。RGB 用 GT 区域对齐首帧，目标色通道至少领先 45，目标色面积达到首帧的一半且多于相反色，与自身模板的像素平均绝对误差更小。胸标白色区域的匹配率另记。位置偏移也会影响外观评分。</p>
+<p>红蓝色系为发现首个分块边界的色值漂移后增设的敏感性分析。红或蓝通道领先其他两通道至少 45 时按对应身份读取，其余像素视作背景。固定身份映射、IoU 门槛和 RGB 外观评分保持不变。</p>
 <p>探索性判据要求遮挡前两任务共同通过至少 9 帧，重现后差值至少 25 个百分点，且比遮挡前增加至少 25 个百分点。连续两个相邻时长满足条件，且此前各档已完成并通过遮挡前检查，才标出持续分离起点。单个种子只支持描述性比较。每个请求只继承两帧历史，结果不能直接推断模型内部记忆。</p>
 </details>
 <footer><a href="results.json" download>实验清单 JSON</a><a id="csv" href="scores.csv" download hidden>逐路线指标 CSV</a>
@@ -162,7 +166,12 @@ const tiles=['参考视频','GT 真值','分割生成','RGB 生成'].map(name=>{
 zoom(null);
 const pct=x=>(100*x).toFixed(1).replace(/\.0$/,'')+'%';
 const format=x=>(x>0?'+':'')+x.toFixed(1).replace(/\.0$/,'');
-let gap,route,trial,hide,ready=false,task,blob,serial=0,frame=0,raf;
+let gap,route,trial,hide,ready=false,task,blob,serial=0,frame=0,raf,decoder='comparison';
+function routeScore(){
+  const s=trial[decoder];
+  const details=phase=>`分割 ${pct(s[phase].seg)}，RGB ${pct(s[phase].rgb)}`;
+  $('#routeScore').textContent=s?`当前${route==='straight'?'直行':'交叉'}路线 · 遮挡前${details('pre')}。重现后${details('post')}。`:'';
+}
 function position(i){
   frame=Math.max(0,Math.min(end,i));slider.value=frame;
   $('#prev').disabled=!frame;$('#next').disabled=frame===end;
@@ -235,8 +244,7 @@ async function load(g,r,i){
   all('[data-route]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.route===r));
   all('tbody tr').forEach(tr=>tr.classList.toggle('current',+tr.dataset.row===g));
   $('#order').textContent='出口从左至右　'+(r==='straight'?'A → B':'B → A');
-  const s=trial.comparison;
-  $('#routeScore').textContent=s?`当前${r==='straight'?'直行':'交叉'}路线 · 分割身份 ${pct(s.post.seg)}，RGB 外观 ${pct(s.post.rgb)}，两项均通过 ${s.post.both}/12 帧。`:'';
+  routeScore();
   $('#hidden').style.cssText=`left:${100*(80-gap)/96}%;width:${100*gap/96}%`;
   $('#avail').style.width=100*Math.min(...trial.lengths)/2304+'%';
   for(const [id,t] of Object.entries({start:0,motion:hide-192,pre:hide-36,inside:hide+gap*12,exit:1920,post:1929})){
@@ -270,9 +278,21 @@ function selectGap(g){
 for(const g of data.gaps){
   const tab=add('button',$('#gaps'),g+' 秒');
   tab.dataset.gap=g;tab.onclick=()=>selectGap(g);
+}
+all('[data-route]').forEach(b=>b.onclick=()=>load(gap,b.dataset.route,frame));
+all('[data-decoder]').forEach(b=>b.onclick=()=>render(b.dataset.decoder));
+function render(mode){
+decoder=mode;
+const scores=mode==='family'?data.family_scores:data.scores;
+const onset=mode==='family'?data.family_onset:data.onset;
+all('[data-decoder]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.decoder===mode));
+$('tbody').replaceChildren();$('#chart').replaceChildren();$('#chart').setAttribute('hidden','');
+if(trial)routeScore();
+for(const g of data.gaps){
   const tr=add('tr',$('tbody'));tr.dataset.row=g;
+  tr.classList.toggle('current',g===gap);
   const btn=add('button',add('td',tr),g+' 秒');btn.onclick=()=>{selectGap(g);$('#controls').scrollIntoView()};
-  const s=data.scores[g], lengths=Object.values(data.cases[g]).flatMap(row=>row.lengths.slice(2));
+  const s=scores[g], lengths=Object.values(data.cases[g]).flatMap(row=>row.lengths.slice(2));
   const n=lengths.filter(x=>x===2304).length;
   add('td',tr,s?`${s.pre.both}/12`:'—').className='wide';
   add('td',tr,s?pct(s.post.seg):'—').className='seg';
@@ -284,13 +304,13 @@ for(const g of data.gaps){
   const cell=add('td',tr,status);
   if(s){const a=add('a',cell,'JSON');a.href=`robots-${String(g).padStart(2,'0')}-scores.json`;a.download=''}
 }
-all('[data-route]').forEach(b=>b.onclick=()=>load(gap,b.dataset.route,frame));
-const scored=Object.keys(data.scores).length;
+const scored=Object.keys(scores).length;
 $('#csv').hidden=!scored;
 $('#status').textContent=`完整生成 ${data.complete}/28　配对评分 ${scored}/7`;
-$('#summary').textContent=data.onset?`观察到的持续分离始于 ${data.onset} 秒遮挡。单种子探索性结果。`:
+$('#summary').textContent=onset?`观察到的持续分离始于 ${onset} 秒遮挡。单种子探索性结果。`:
   scored<7?'持续分离起点待判定。每档需直行、交叉两条路线的分割和 RGB 全部完成。':
-  Object.values(data.scores).some(v=>!v.eligible)?'存在遮挡前失配，无法确定持续分离起点。':'七档中未观察到满足判据的持续分离。';
+  Object.values(scores).some(v=>!v.eligible)?'存在遮挡前失配，无法确定持续分离起点。':'七档中未观察到满足判据的持续分离。';
+if(mode==='family')$('#summary').textContent+=' 红蓝色系为事后诊断，允许同色系内的色值漂移。';
 if(scored){
   const chart=$('#chart');chart.removeAttribute('hidden');
   function plot(tag,attrs,text=''){
@@ -308,7 +328,7 @@ if(scored){
     plot('text',{x:235+j*156,y:18,fill:color},j?'■  RGB 外观':'●  分割身份');
     let last=null;
     data.gaps.forEach((g,i)=>{
-      const x=75+i*97,v=data.scores[g];
+      const x=75+i*97,v=scores[g];
       if(!j)plot('text',{x,y:205,'text-anchor':'middle'},g+' 秒');
       if(!v){last=null;return}
       const y=176-v.post[k]*144;
@@ -320,6 +340,8 @@ if(scored){
     });
   }
 }
+}
+render('comparison');
 const initial=data.onset||data.gaps.find(g=>data.cases[g].straight.lengths.every(n=>n===2304))||64;
 load(initial,'straight',data.cases[initial].straight.lengths.every(n=>n===2304)?1929:48);
 </script>

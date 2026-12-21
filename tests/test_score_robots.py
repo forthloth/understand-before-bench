@@ -8,7 +8,9 @@ import cv2
 import numpy as np
 
 from tools.long_robots import events, GAPS, PALETTE, Scene
-from tools.score_long_robots import appearance_test, contrast, frames, onset, paired_summary, score
+from tools.score_long_robots import (appearance_test, color_family, contrast, frames, identity_hit,
+                                     onset, paired_summary, score)
+from ubb.metrics import _confusion
 from ubb.media import dump, read_video, write_video
 
 
@@ -27,6 +29,15 @@ def write_lane(root, clip, split):
 
 
 class RobotScoring(unittest.TestCase):
+    def test_family_handles_paint_drift_and_rejects_swaps(self):
+        image = np.uint8([[[224, 0, 0], [0, 71, 223], [220, 221, 219], [0, 255, 0]]])
+        truth = np.uint8([[1, 2, 0, 0]])
+        decoded = color_family(image)
+        np.testing.assert_array_equal(decoded, truth)
+        self.assertTrue(identity_hit(_confusion(truth, decoded, 3)))
+        decoded[0, :2] = (2, 1)
+        self.assertFalse(identity_hit(_confusion(truth, decoded, 3)))
+
     def test_paired_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)

@@ -76,6 +76,20 @@ def colors(obj, pixels):
     return dict(red=red, blue=blue, valid=red + blue, expected=red if obj == 1 else blue)
 
 
+def color_family(image):
+    """Fixed red/blue sensitivity check. No fitting to GT or generated pixels."""
+    r, g, b = cv2.split(image)
+    labels = np.zeros(r.shape, np.uint8)
+    labels[cv2.subtract(r, cv2.max(g, b)) >= DOMINANCE] = 1
+    labels[cv2.subtract(b, cv2.max(r, g)) >= DOMINANCE] = 2
+    return labels
+
+
+def identity_hit(counts):
+    return bool(np.all(_ious(counts) >= .5) and
+                np.all(2 * counts.diagonal()[1:] > counts[1:].sum(axis=1)))
+
+
 def appearance_test(obj, pixels, templates):
     # The silhouettes translate without rotation or scale in both evaluation windows.
     own, other = templates[obj], templates[3 - obj]
@@ -152,6 +166,9 @@ def score_route(data, run, event):
     recovery = np.zeros_like(full)
     votes, hidden = [], []
     windows = {name: dict(seg=[], rgb=[]) for name in ("pre", "post")}
+    family_windows = {name: dict(seg=[], rgb=windows[name]["rgb"]) for name in windows}
+    family_ious = {name: [] for name in windows}
+    pre_votes = []
     appearance = {name: {1: [], 2: []} for name in windows}
     lanes = [frames(run / key / lane, event) for lane in ("seg_a", "rgb")]
     for i, (truth, seg, rgb) in enumerate(zip(masks(labels, event), *lanes, strict=True)):
@@ -171,24 +188,37 @@ def score_route(data, run, event):
             for obj in (1, 2):
                 current.append(inspect_target(obj, truth, counts, seg))
                 appearance[phase][obj].append(appearance_test(obj, rgb[truth == obj], templates))
-            windows[phase]["seg"].append(bool(np.all(_ious(counts) >= .5)) and
-                                         all(v["correct_color"] > .5 for v in current))
+            windows[phase]["seg"].append(identity_hit(counts))
+            family_counts = _confusion(truth, color_family(seg), 3)
+            family_windows[phase]["seg"].append(identity_hit(family_counts))
+            family_ious[phase].append(_ious(family_counts))
             windows[phase]["rgb"].append(all(rows[-1]["hit"] for rows in appearance[phase].values()))
             if phase == "post":
                 recovery += counts
                 votes.extend(current)
+            else:
+                pre_votes.extend(current)
     hits = windows["post"]["seg"]
     majority = {k: float(np.mean([v[k] > .5 for v in votes])) for k in votes[0]}
     majority["mixed"] = sum(max(v.values()) <= .5 for v in votes) / len(votes)
     seg_stats = dict(both_correct_rate=float(np.mean(hits)), both_correct=hits,
                      miou=_miou(full), recovery_miou=_miou(recovery),
+                     pre_pixel_fraction=average(pre_votes),
                      recovery_pixel_fraction=average(votes), recovery_majority_rate=majority,
                      hidden_foreground_fraction=float(np.mean(hidden)),
                      hidden_any_foreground_rate=float(np.mean(np.array(hidden) > 0)))
-    return dict(case=key, seg_a=seg_stats, windows=windows,
+    family = dict(windows=family_windows,
+                  comparison=contrast(**{k: paired_summary(**v) for k, v in family_windows.items()}),
+                  per_id_iou={p: np.mean(v, axis=0).tolist() for p, v in family_ious.items()})
+    return dict(case=key, seg_a=seg_stats, windows=windows, family=family,
                 comparison=contrast(**{k: paired_summary(**v) for k, v in windows.items()}),
                 rgb={str(obj): average(rows) for obj, rows in appearance["post"].items()},
                 rgb_pre={str(obj): average(rows) for obj, rows in appearance["pre"].items()})
+
+
+def joint_windows(routes):
+    return {phase: {lane: np.logical_and(*(r["windows"][phase][lane] for r in routes.values()))
+                    for lane in ("seg", "rgb")} for phase in ("pre", "post")}
 
 
 def score(data, run, gap):
@@ -205,13 +235,16 @@ def score(data, run, gap):
         if events["straight"][field] != events["cross"][field]:
             raise ValueError(f"Unpaired {field}")
     routes = {route: score_route(data, run, event) for route, event in events.items()}
-    windows = {phase: {lane: np.logical_and(*(r["windows"][phase][lane] for r in routes.values()))
-                       for lane in ("seg", "rgb")} for phase in ("pre", "post")}
+    windows = joint_windows(routes)
+    family = joint_windows({k: v["family"] for k, v in routes.items()})
     paired = windows["post"]["seg"]
     comparison = contrast(**{k: paired_summary(**v) for k, v in windows.items()})
     return dict(gap_s=gap, recovery_start=events["straight"]["fully_visible_frame"],
                 pre_start=events["straight"]["hide_frame"] - events["straight"]["fps"] - WINDOW,
                 comparison=comparison, protocol="paired-robots-v1",
+                family=dict(comparison=contrast(**{k: paired_summary(**v) for k, v in family.items()}),
+                            criterion=f"Post hoc sensitivity check. Red or blue leads by >= {DOMINANCE}. "
+                                      "Same IoU and coverage criteria. No recoloring or ID remapping."),
                 recovery_frames=WINDOW, paired_both_correct_rate=float(paired.mean()),
                 paired_both_correct=paired.tolist(), routes=routes,
                 segmentation=f"Fixed IDs, RGB radius {RADIUS}. Both need IoU >= 0.5 and >50% "

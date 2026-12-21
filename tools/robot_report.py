@@ -104,16 +104,19 @@ def clip(run, cache, dest, event):
     return dict(src=filename, lengths=lengths)
 
 
-def verify_score(result, gap):
+def verify_score(result, gap, *, family=False):
     if (result["protocol"] != "paired-robots-v1" or result["gap_s"] != gap
             or result["recovery_start"] != 1929 or result["recovery_frames"] != 12
             or result["pre_start"] != 1920 - gap * FPS - 36):
         raise ValueError("Wrong trial or recovery window")
-    rows = result["routes"]
+    rows = {}
     for route in ROUTES:
-        row = rows[route]
-        if row["case"] != events(gap, route)["case"]:
+        source = result["routes"][route]
+        if source["case"] != events(gap, route)["case"]:
             raise ValueError("Wrong route")
+        row = rows[route] = source["family"] if family else source
+        if any(row["windows"][p]["rgb"] != source["windows"][p]["rgb"] for p in ("pre", "post")):
+            raise ValueError("RGB changed across decoders")
         for window in row["windows"].values():
             for flags in window.values():
                 if len(flags) != 12 or any(type(b) is not bool for b in flags):
@@ -123,7 +126,7 @@ def verify_score(result, gap):
     def joint(phase, lane):
         return [all(pair) for pair in zip(*(rows[r]["windows"][phase][lane] for r in ROUTES), strict=True)]
     summary = contrast(**{p: paired_summary(joint(p, "seg"), joint(p, "rgb")) for p in ("pre", "post")})
-    if result["comparison"] != summary:
+    if (result["family"] if family else result)["comparison"] != summary:
         raise ValueError("Inconsistent paired score")
     return summary
 
@@ -132,7 +135,7 @@ def build(run, cache, dest):
     cache.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(run / "public/appearance.png", dest / "appearance.png")
-    cases, results, exports = {}, {}, []
+    cases, results, families, exports = {}, {}, {}, []
     complete = 0
     for gap in reversed(GAPS):
         cases[gap] = {r: clip(run, cache, dest, events(gap, r)) for r in ROUTES}
@@ -145,20 +148,24 @@ def build(run, cache, dest):
             raise ValueError("Scores present without all generated videos")
         result = json.loads(path.read_text())
         results[gap] = verify_score(result, gap)
+        families[gap] = verify_score(result, gap, family=True)
         for route in ROUTES:
             cases[gap][route]["comparison"] = result["routes"][route]["comparison"]
+            cases[gap][route]["family"] = result["routes"][route]["family"]["comparison"]
         shutil.copyfile(path, dest / path.name)
-        for route in ("paired", *ROUTES):
-            item = results[gap] if route == "paired" else result["routes"][route]["comparison"]
-            exports.append(dict(gap_s=gap, route=route, **{phase + "_" + name: value
-                                for phase in ("pre", "post") for name, value in item[phase].items()},
-                                net_pp=item["net_pp"], eligible=item["eligible"], candidate=item["candidate"]))
+        for decoder, summary in (("comparison", results[gap]), ("family", families[gap])):
+            for route in ("paired", *ROUTES):
+                item = summary if route == "paired" else cases[gap][route][decoder]
+                exports.append(dict(gap_s=gap, route=route, decoder=decoder, **{phase + "_" + name: value
+                                    for phase in ("pre", "post") for name, value in item[phase].items()},
+                                    net_pp=item["net_pp"], eligible=item["eligible"], candidate=item["candidate"]))
     if exports:
         with (dest / "scores.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(exports[0]))
             writer.writeheader()
             writer.writerows(sorted(exports, key=lambda row: row["gap_s"]))
-    manifest = dict(gaps=GAPS, cases=cases, scores=results, onset=onset(results), complete=complete)
+    manifest = dict(gaps=GAPS, cases=cases, scores=results, onset=onset(results), complete=complete,
+                    family_scores=families, family_onset=onset(families))
     text = json.dumps(manifest, allow_nan=False, separators=(",", ":"))
     (dest / "results.json").write_text(text)
     page = Path(__file__).with_name("robots.html").read_text()
