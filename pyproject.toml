@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=66"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "understand-before-bench"
+version = "0.1.0"
+description = "Streaming video generation and identity diagnostics for CodeVideoBench"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "opencv-python-headless>=4.9", "imageio-ffmpeg>=0.5"]
+
+[project.scripts]
+ubb = "ubb.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ubb*"]
