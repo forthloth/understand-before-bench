@@ -93,7 +93,7 @@ footer{font-size:12px}#chart{font-size:18px}.section{gap:4px}.section .cluster{g
 <span class="muted" id="order"></span></div></div>
 <main></main>
 <video muted playsinline preload="auto" hidden></video>
-<div class="timing"><div id="phase"></div><div class="cluster">
+<div class="timing"><div class="cluster"><div id="phase"></div><a id="permalink" href="#" title="当前路线与帧的链接" aria-label="当前路线与帧的链接"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></a></div><div class="cluster">
 <button id="start">首帧</button><button id="motion">分流</button><button id="pre">遮挡前</button>
 <button id="inside">完全遮挡</button><button id="exit">开门</button><button id="post">重现评分</button></div></div>
 <nav aria-label="同步播放">
@@ -127,7 +127,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <div class="tabs" role="group" aria-label="分割身份解码方式">
 <button data-decoder="comparison">固定色</button><button data-decoder="family">红蓝色系 · 诊断</button></div>
 <span id="status"></span></div>
-<p id="summary"></p><p id="routeScore"></p>
+<p id="summary"></p><p id="routeScore"></p><p id="samples"></p>
 <section id="temporal" hidden>
 <div class="row"><strong>当前路线 · 逐秒通过率</strong><span id="readout"></span><span>浅色 0%　深色 100%　斜纹为未评分</span></div>
 <div class="track seg">分割身份<div class="strip" id="segStrip"></div></div>
@@ -220,6 +220,7 @@ function position(i){
   highlight();
   $('#prev').disabled=!frame;$('#next').disabled=frame===end;
   $('output').textContent=`${(frame/fps).toFixed(3)} s · F${frame}`;
+  $('#permalink').href=`?gap=${gap}&route=${route}&decoder=${decoder}&frame=${frame}`;
   $('#phase').textContent=`${80-gap} 至 80 秒完全遮挡　`+
     (frame<hide-192?'初始阶段':frame<hide-48?'分流阶段':frame<hide-24?'遮挡前':frame<hide?'合门':
      frame<1920?'完全遮挡':frame<1929?'开门':frame<1941?'重现评分窗口':'重现后');
@@ -331,7 +332,22 @@ const scores=mode==='family'?data.family_scores:data.scores;
 const onset=mode==='family'?data.family_onset:data.onset;
 all('[data-decoder]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.decoder===mode));
 $('tbody').replaceChildren();$('#chart').replaceChildren();$('#chart').setAttribute('hidden','');
-if(trial)routeScore();
+if(trial){routeScore();position(frame)}
+$('#samples').replaceChildren();
+const links=[];
+for(const g of data.gaps){
+  for(const [r,c] of Object.entries(data.cases[g])){
+    if(c.family?.candidate)links.push([g,r]);
+  }
+}
+if(links.length){
+  $('#samples').textContent='单路线色系诊断中达到差值阈值的样本　';
+  for(const [g,r] of links){
+    const link=add('a',$('#samples'),`${g} 秒${r==='cross'?'交叉':'直行'}`);
+    link.href=`?gap=${g}&route=${r}&decoder=family&frame=1929`;
+    link.style.marginRight='12px';
+  }
+}
 for(const g of data.gaps){
   const tr=add('tr',$('tbody'));tr.dataset.row=g;
   tr.classList.toggle('current',g===gap);
@@ -385,8 +401,13 @@ if(scored){
   }
 }
 }
-render('comparison');
-const initial=data.onset||data.gaps.find(g=>data.cases[g].straight.lengths.every(n=>n===2304))||64;
-load(initial,'straight',data.cases[initial].straight.lengths.every(n=>n===2304)?1929:48);
+const query=new URLSearchParams(location.search);
+render(query.get('decoder')==='family'?'family':'comparison');
+const requested=Number(query.get('gap')), branch=query.get('route')==='cross'?'cross':'straight';
+const initial=data.gaps.includes(requested)?requested:
+  data.onset||data.gaps.find(g=>data.cases[g].straight.lengths.every(n=>n===2304))||64;
+const target=Number(query.get('frame'));
+load(initial,branch,query.has('frame')&&Number.isInteger(target)&&target>=0&&target<=end?target:
+     data.cases[initial][branch].lengths.every(n=>n===2304)?1929:48);
 </script>
 </html>
