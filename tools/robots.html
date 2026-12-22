@@ -54,6 +54,14 @@ tr.current{background:#e9f5f1}td a{margin-left:12px;font-size:12px}
 details{margin-top:16px;font-size:13px}summary{font-weight:600}details p{margin:7px 0;max-width:102ch}
 footer{margin-top:20px;padding:12px 0;border-top:1px solid var(--line);color:var(--muted);font-size:13px;display:flex;flex-wrap:wrap;gap:6px 20px}
 #routeScore{margin-top:10px}#routeScore:empty{display:none}
+#temporal{margin:12px 0;color:var(--muted);font-size:13px}
+#temporal .row{flex-wrap:wrap;margin-bottom:6px;gap:4px 14px}
+.track{display:grid;grid-template-columns:68px minmax(0,1fr);gap:8px;align-items:center;margin:3px 0}
+.strip{height:18px;position:relative;display:flex;background:#eef1f2}
+.strip i{flex:1;cursor:pointer;background-color:var(--tone);border-right:1px solid #ffffff3b}
+.strip i.na{background:repeating-linear-gradient(120deg,#e4e8e8,#e4e8e8 3px,#f3f6f6 3px,#f3f6f6 6px)}
+.strip i.active{outline:2px solid var(--ink);outline-offset:0;z-index:1}
+.ruler{display:flex;justify-content:space-between;margin-left:76px;font-size:11px}
 #chart{display:block;max-width:800px;margin:14px auto;width:100%;height:auto;stroke:none;fill:var(--muted);font-size:14px}
 @media(max-width:1080px){main{grid-template-columns:1fr 1fr}.identity img{width:100px}#controls{gap:8px}
 main{max-width:910px;margin:auto}.timing .cluster{gap:0}.timing button{padding:0 6px}th,td{padding:6px 5px}}
@@ -120,6 +128,12 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <button data-decoder="comparison">固定色</button><button data-decoder="family">红蓝色系 · 诊断</button></div>
 <span id="status"></span></div>
 <p id="summary"></p><p id="routeScore"></p>
+<section id="temporal" hidden>
+<div class="row"><strong>当前路线 · 逐秒通过率</strong><span id="readout"></span><span>浅色 0%　深色 100%　斜纹为未评分</span></div>
+<div class="track seg">分割身份<div class="strip" id="segStrip"></div></div>
+<div class="track rgb">RGB 外观<div class="strip" id="rgbStrip"></div></div>
+<div class="ruler"><span>0</span><span>16</span><span>32</span><span>48</span><span>64</span><span>80</span><span>96 s</span></div>
+</section>
 <svg id="chart" viewBox="0 0 700 220" role="img" aria-label="两条路线共同通过的分割身份和 RGB 外观保持率" hidden></svg>
 <table><thead><tr><th>遮挡</th><th class="wide">遮挡前均通过</th><th class="seg">分割身份</th><th class="rgb">RGB 外观</th><th>差值<br class="wide"> (pp)</th><th class="wide">仅分割通过</th><th>状态</th></tr></thead><tbody></tbody></table>
 <details><summary>评测协议与判定标准</summary>
@@ -127,9 +141,11 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <p>遮挡前取合门前 1.5 到 1 秒的 12 帧，重现后取第 1929 至 1940 帧（从 0 开始）。每帧两台机器人均需通过，同一时刻直行和交叉均通过才计入表中。差值为分割身份通过率减去 RGB 外观通过率，单位为百分点。12 帧来自同一次生成。</p>
 <p>分割按首帧固定色解码，RGB 距离上限为 64，每个 ID 的 IoU 至少为 0.5 且正确色覆盖真值区域超过一半。RGB 用 GT 区域对齐首帧，目标色通道至少领先 45，目标色面积达到首帧的一半且多于相反色，与自身模板的像素平均绝对误差更小。胸标白色区域的匹配率另记。位置偏移也会影响外观评分。</p>
 <p>红蓝色系为发现首个分块边界的色值漂移后增设的敏感性分析。红或蓝通道领先其他两通道至少 45 时按对应身份读取，其余像素视作背景。固定身份映射、IoU 门槛和 RGB 外观评分保持不变。</p>
+<p>逐秒通过率是单条路线的补充诊断，分母是该秒内可评分的帧数。排除第 0 帧、合门前最后 1 秒、完全遮挡区间和开门后最初 9 帧。七档主表使用两条路线共同通过的固定窗口。</p>
 <p>探索性判据要求遮挡前两任务共同通过至少 9 帧，重现后差值至少 25 个百分点，且比遮挡前增加至少 25 个百分点。连续两个相邻时长满足条件，且此前各档已完成并通过遮挡前检查，才标出持续分离起点。单个种子只支持描述性比较。每个请求只继承两帧历史，结果不能直接推断模型内部记忆。</p>
 </details>
 <footer><a href="results.json" download>实验清单 JSON</a><a id="csv" href="scores.csv" download hidden>逐路线指标 CSV</a>
+<a id="timeCsv" href="timeline.csv" download hidden>逐秒数据 CSV</a>
 <a href="https://github.com/forthloth/understand-before-bench/blob/main/docs/long-robots.md">实验设计与复现</a>
 <span>程序合成样本 · CodeVideoBench 数据格式</span></footer>
 <script>
@@ -167,13 +183,41 @@ zoom(null);
 const pct=x=>(100*x).toFixed(1).replace(/\.0$/,'')+'%';
 const format=x=>(x>0?'+':'')+x.toFixed(1).replace(/\.0$/,'');
 let gap,route,trial,hide,ready=false,task,blob,serial=0,frame=0,raf,decoder='comparison';
+let shown=-1;
+function highlight(){
+  const second=Math.floor(frame/fps);
+  if(!trial?.timeline||shown===second)return;
+  shown=second;
+  const row=trial.timeline[second],key=decoder==='family'?'family':'fixed';
+  $('#readout').textContent=`${second} 至 ${second+1} 秒　`+(row.visible?
+    `分割 ${row[key]}/${row.visible}　RGB ${row.rgb}/${row.visible}`:'未评分');
+  all('.strip').forEach(bar=>{
+    bar.querySelector('.active')?.classList.remove('active');
+    bar.children[second]?.classList.add('active');
+  });
+}
 function routeScore(){
   const s=trial[decoder];
   const details=phase=>`分割 ${pct(s[phase].seg)}，RGB ${pct(s[phase].rgb)}`;
   $('#routeScore').textContent=s?`当前${route==='straight'?'直行':'交叉'}路线 · 遮挡前${details('pre')}。重现后${details('post')}。`:'';
+  $('#temporal').hidden=!trial.timeline;
+  if(!trial.timeline)return;
+  $('#timeCsv').hidden=false;
+  for(const [id,k,color] of [['#segStrip',decoder==='family'?'family':'fixed','38,94,175'],['#rgbStrip','rgb','168,65,33']]){
+    const bar=$(id);bar.replaceChildren();
+    for(const row of trial.timeline){
+      const tick=add('i',bar);
+      if(row.visible)tick.style.setProperty('--tone',`rgba(${color},${.06+.94*row[k]/row.visible})`);
+      else tick.className='na';
+      tick.title=`${row.second} s · ${row.visible?row[k]+'/'+row.visible:'未评分'}`;
+      tick.onclick=()=>jump(row.second*fps+12);
+    }
+  }
+  shown=-1;highlight();
 }
 function position(i){
   frame=Math.max(0,Math.min(end,i));slider.value=frame;
+  highlight();
   $('#prev').disabled=!frame;$('#next').disabled=frame===end;
   $('output').textContent=`${(frame/fps).toFixed(3)} s · F${frame}`;
   $('#phase').textContent=`${80-gap} 至 80 秒完全遮挡　`+

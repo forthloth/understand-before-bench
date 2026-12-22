@@ -42,6 +42,7 @@ do
     --gap "$gap" --output "$run/robots-$tag-scores.json"
 done
 python -m tools.robot_web_media --data "$data" --output "$run/public"
+python -m tools.robot_timeline --data "$data" --run "$run"
 python -m tools.robot_report --run "$run" --cache "$run/mosaics" --dest "$run/web/robots"
 ```
 
@@ -59,6 +60,8 @@ python -m tools.robot_report --run "$run" --cache "$run/mosaics" --dest "$run/we
 | 配对结果 | 同时通过、仅分割通过、仅 RGB 通过、全部失败的帧数。两路通过率之差以百分点报告，另报遮挡后相对遮挡前的差值变化。 |
 
 **事后敏感性分析**。首条 64 秒直行分割在第 5 秒分块切换后仍呈红蓝两色，但色值已偏离首帧调色板。因此保留原有固定色判据，另报 `family`。在分割视频全图中，红或蓝通道领先其余两通道至少 45 的像素分别读为 ID 1 或 2，其余读为背景。IoU、覆盖门槛、窗口和两路线联合判据均不变。两种解码共享同一份 RGB 外观结果。允许色值漂移也会引入误认有色背景的风险，需结合画面和 IoU 查看。
+
+**逐秒诊断**。一个时长内，两路都可能在重现时失败。补充显示每条路线在遮挡前和开门后的逐秒通过帧数，定位首个异常分块。排除第 0 帧、完全遮挡前最后 1 秒、完全遮挡和开门后的 9 帧。`timeline.csv` 中的 `visible` 为分母，`fixed`、`family`、`rgb` 为该秒两台机器人同时通过的帧数，分母为零的秒不参与比较。该分析与跨时长的分离判据分开报告。
 
 探索性起点要求遮挡前至少 9/12 帧同时通过，遮挡后分割通过率高出 RGB 至少 25 个百分点，且差值较遮挡前增加至少 25 个百分点。要求连续两档满足，取较短一档。更短档缺测或未通过遮挡前检查时，起点暂不判定。仅最长一档出现差异时可以报告该点，无法判断持续性。每个种子只有一对路线，12 帧在时间上相关，判据不代表统计显著性。
 

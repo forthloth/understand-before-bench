@@ -131,14 +131,37 @@ def verify_score(result, gap, *, family=False):
     return summary
 
 
+def timeline(path, event):
+    result = json.loads(path.read_text())
+    if (result["case"] != event["case"] or result["fps"] != FPS or len(result["rows"]) != FRAMES // FPS):
+        raise ValueError(f"Unexpected time series: {path}")
+    for second, row in enumerate(result["rows"]):
+        n = sum(0 < i < event["hide_frame"] - FPS or i >= event["fully_visible_frame"]
+                for i in range(second * FPS, (second + 1) * FPS))
+        if row["second"] != second or row["visible"] != n or any(
+                type(row[k]) is not int or not 0 <= row[k] <= n for k in ("fixed", "family", "rgb")):
+            raise ValueError(f"Invalid second {second} in {path}")
+    return result["rows"]
+
+
 def build(run, cache, dest):
     cache.mkdir(parents=True, exist_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(run / "public/appearance.png", dest / "appearance.png")
-    cases, results, families, exports = {}, {}, {}, []
+    cases, results, families, exports, times = {}, {}, {}, [], []
     complete = 0
     for gap in reversed(GAPS):
         cases[gap] = {r: clip(run, cache, dest, events(gap, r)) for r in ROUTES}
+        for route in ROUTES:
+            event = events(gap, route)
+            raw = run / event["case"] / "timeline.json"
+            if not raw.is_file():
+                continue
+            if min(cases[gap][route]["lengths"]) != FRAMES:
+                raise ValueError("Time series without both complete tracks")
+            rows = timeline(raw, event)
+            cases[gap][route]["timeline"] = rows
+            times.extend(dict(gap_s=gap, route=route, **row) for row in rows)
         n = sum(v == FRAMES for row in cases[gap].values() for v in row["lengths"][2:])
         complete += n
         path = run / f"robots-{gap:02d}-scores.json"
@@ -164,6 +187,11 @@ def build(run, cache, dest):
             writer = csv.DictWriter(f, fieldnames=list(exports[0]))
             writer.writeheader()
             writer.writerows(sorted(exports, key=lambda row: row["gap_s"]))
+    if times:
+        with (dest / "timeline.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(times[0]))
+            writer.writeheader()
+            writer.writerows(sorted(times, key=lambda row: row["gap_s"]))
     manifest = dict(gaps=GAPS, cases=cases, scores=results, onset=onset(results), complete=complete,
                     family_scores=families, family_onset=onset(families))
     text = json.dumps(manifest, allow_nan=False, separators=(",", ":"))

@@ -1,13 +1,30 @@
 from pathlib import Path
 import tempfile
 import unittest
+import numpy as np
 
-from tools.long_robots import events
+from tools.long_robots import events, PALETTE
 from tools.robot_report import clip, verify_score
+from tools.robot_timeline import tally
 from tools.score_long_robots import contrast, paired_summary
 
 
 class RobotReportTests(unittest.TestCase):
+    def test_timeline_skips_anchor_and_shutter_and_detects_drift(self):
+        event = events(1, "straight")
+        event.update(fps=4, frames=24, hide_frame=12, fully_visible_frame=18)
+        ids = np.ones((24, 8, 8), np.uint8)
+        ids[:, :, 4:] = 2
+        rgb = PALETTE[ids]
+        seg = rgb.copy()
+        seg[4:8, :, :4] = [220, 0, 0]
+        seg[18:] = 0
+        rows = tally(event, ids, rgb[0], seg, rgb)
+        self.assertEqual([r["visible"] for r in rows], [3, 4, 0, 0, 2, 4])
+        self.assertEqual([r["fixed"] for r in rows], [3, 0, 0, 0, 0, 0])
+        self.assertEqual([r["family"] for r in rows], [3, 4, 0, 0, 0, 0])
+        self.assertEqual([r["rgb"] for r in rows], [3, 4, 0, 0, 2, 4])
+
     def test_check_joint_counts_from_both_routes(self):
         good = [True] * 12
         bad = [False] * 12
